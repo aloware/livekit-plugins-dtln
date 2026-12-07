@@ -6,16 +6,14 @@ see it.  The model's 512-sample window fixes 24 ms of it.  The rest is ours:
 the lead that covers the 128-sample hop, and the two rate converters.
 """
 
+import logging
+
 import numpy as np
 import pytest
 from livekit import rtc
 
 from livekit.plugins.dtln import DTLNNoiseSuppressor
-from livekit.plugins.dtln.noise_suppressor import (
-    _FirResampler,
-    _SoxrResampler,
-    _make_resampler,
-)
+from livekit.plugins.dtln.noise_suppressor import _FirResampler
 
 FIR_RATES = [8000, 16000, 24000, 32000, 48000]
 # 24 ms window + 8.5 ms hop lead + 1 ms per converter (2 ms at 8 kHz).
@@ -42,6 +40,11 @@ def _run(ns: DTLNNoiseSuppressor, pcm: np.ndarray, sr: int, frame_samples: int) 
     return np.concatenate(out).astype(np.float64) / 32768.0
 
 
+def _warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    """What the suppressor reported, such as an output underrun."""
+    return [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+
+
 def _delay_ms(reference: np.ndarray, delayed: np.ndarray, sr: int) -> float:
     """Lag of ``delayed`` behind ``reference`` at the cross-correlation peak."""
     n = 1 << (len(reference) + len(delayed)).bit_length()
@@ -61,10 +64,10 @@ def test_delay_stays_near_the_model_minimum(sr):
 
 @pytest.mark.parametrize("sr", FIR_RATES)
 @pytest.mark.parametrize("frame_ms", [7, 10, 20, 33, 50])
-def test_the_hop_lead_never_runs_dry(sr, frame_ms):
+def test_the_hop_lead_never_runs_dry(sr, frame_ms, caplog):
     ns = DTLNNoiseSuppressor(strength=1.0)
     _run(ns, _noise(sr), sr, sr * frame_ms // 1000)
-    assert ns._underruns == 0
+    assert _warnings(caplog) == []
 
 
 def test_first_frame_is_answered_with_audio_not_a_silent_placeholder():
@@ -75,9 +78,8 @@ def test_first_frame_is_answered_with_audio_not_a_silent_placeholder():
     assert first_sound_ms <= MAX_DELAY_MS
 
 
-def test_other_rates_fall_back_to_the_buffering_converter():
+def test_a_rate_without_a_fir_converter_still_carries_the_signal():
     sr = 44100
-    assert isinstance(_make_resampler(sr, 16000), _SoxrResampler)
     ns = DTLNNoiseSuppressor(strength=0.0)
     pcm = _noise(sr)
     out = _run(ns, pcm, sr, sr // 100)
@@ -85,9 +87,8 @@ def test_other_rates_fall_back_to_the_buffering_converter():
 
 
 @pytest.mark.parametrize("in_rate,out_rate", [(48000, 16000), (24000, 16000), (16000, 24000), (16000, 48000)])
-def test_fir_converter_is_chosen_and_keeps_sample_count(in_rate, out_rate):
-    rs = _make_resampler(in_rate, out_rate)
-    assert isinstance(rs, _FirResampler)
+def test_fir_converter_keeps_sample_count(in_rate, out_rate):
+    rs = _FirResampler(in_rate, out_rate)
     x = np.random.default_rng(1).standard_normal(in_rate).astype(np.float32)
     out = np.concatenate([rs.push(x[i : i + 237]) for i in range(0, len(x), 237)])
     assert abs(len(out) - out_rate) <= 1
@@ -132,7 +133,7 @@ RATE_CHANGES = [(48000, 24000), (16000, 48000), (48000, 8000), (24000, 16000), (
 
 @pytest.mark.parametrize("before,after", RATE_CHANGES)
 @pytest.mark.parametrize("frames_before", [1, 7, 50, 53])
-def test_a_rate_change_keeps_the_fresh_start_delay(before, after, frames_before):
+def test_a_rate_change_keeps_the_fresh_start_delay(before, after, frames_before, caplog):
     """Queued output at the old rate is dropped, and what is still inside the
     16 kHz path counts towards the lead instead of being added on top of it."""
     ns = DTLNNoiseSuppressor(strength=0.0)
@@ -140,17 +141,17 @@ def test_a_rate_change_keeps_the_fresh_start_delay(before, after, frames_before)
     _run(ns, _noise(before, 1.0)[: n * frames_before], before, n)
     pcm = _noise(after, 2.0)
     out = _run(ns, pcm, after, after // 100)
-    assert ns._underruns == 0
+    assert _warnings(caplog) == []
     assert float(np.sqrt((out[after:] ** 2).mean())) > 0.01
     assert _delay_ms(pcm.astype(np.float64) / 32768.0, out, after) <= MAX_DELAY_MS
 
 
 @pytest.mark.parametrize("frame_ms", [7, 20, 33])
-def test_a_rate_change_never_runs_dry_at_other_frame_sizes(frame_ms):
+def test_a_rate_change_never_runs_dry_at_other_frame_sizes(frame_ms, caplog):
     ns = DTLNNoiseSuppressor(strength=0.0)
     for sr in (48000, 24000, 16000, 48000, 8000, 32000):
         _run(ns, _noise(sr, 1.0), sr, sr * frame_ms // 1000)
-    assert ns._underruns == 0
+    assert _warnings(caplog) == []
 
 
 def test_fir_converter_output_does_not_depend_on_chunking():
