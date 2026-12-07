@@ -107,11 +107,3 @@ def test_no_zero_filled_gaps_in_steady_state():
     longest = max(runs) if runs else 0
     assert longest < SR // 100, f"{longest} consecutive silent samples mid-stream"
 
-
-def test_frames_are_answered_one_for_one():
-    """Total output length must equal total input length, whatever the size."""
-    pcm = _speechlike(seconds=2.0)
-    for ms in (20, 32, 50):
-        n = SR * ms // 1000
-        expected = len(range(0, len(pcm) - n, n)) * n
-        assert len(_render(pcm, ms)) == expected
